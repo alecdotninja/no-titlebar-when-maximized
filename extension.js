@@ -8,6 +8,7 @@ const MOTIF_HINTS_NO_TITLE_BAR = "2, 0, 0, 0, 0";
 export default class NoTitleBarWhenMaximizedExtension extends Extension {
   enable() {
     this._xWindows = new WeakMap();
+    this._focusGuards = new Set();
 
     this._createdConnection = global.display.connect(
       "window-created",
@@ -29,6 +30,9 @@ export default class NoTitleBarWhenMaximizedExtension extends Extension {
   disable() {
     global.display.disconnect(this._createdConnection);
     global.window_manager.disconnect(this._changedConnection);
+
+    for (const cancel of this._focusGuards) cancel();
+    this._focusGuards = null;
 
     this._forEachWindow((window) => {
       this._restore(window);
@@ -65,8 +69,46 @@ export default class NoTitleBarWhenMaximizedExtension extends Extension {
     if (window.is_maximized()) {
       xWindow.setMotifHints(MOTIF_HINTS_NO_TITLE_BAR);
     } else {
+      // Mutter drops the focus while it reparents the window into its new
+      // frame, so a window unmaximized with the keyboard ends up behind the
+      // previously focused one. Give the focus back.
+      if (window.has_focus()) this._guardFocus(window);
       xWindow.setMotifHints(MOTIF_HINTS_TITLE_BAR);
     }
+  }
+
+  _guardFocus(window) {
+    const display = global.display;
+    let attempts = 0;
+    let focusId = 0;
+    let timeoutId = 0;
+    let retryId = 0;
+
+    const cancel = () => {
+      if (focusId) display.disconnect(focusId);
+      if (timeoutId) GLib.source_remove(timeoutId);
+      if (retryId) GLib.source_remove(retryId);
+      focusId = timeoutId = retryId = 0;
+      if (this._focusGuards) this._focusGuards.delete(cancel);
+    };
+
+    focusId = display.connect("notify::focus-window", () => {
+      if (display.focus_window === window || retryId || attempts >= 3) return;
+      retryId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+        retryId = 0;
+        if (!window.get_compositor_private() || window.has_focus())
+          return GLib.SOURCE_REMOVE;
+        attempts++;
+        window.activate(display.get_current_time_roundtrip());
+        return GLib.SOURCE_REMOVE;
+      });
+    });
+    timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+      timeoutId = 0;
+      cancel();
+      return GLib.SOURCE_REMOVE;
+    });
+    this._focusGuards.add(cancel);
   }
 
   _restore(window) {
